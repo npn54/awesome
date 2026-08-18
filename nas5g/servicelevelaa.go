@@ -48,21 +48,21 @@ const (
 )
 
 // Service-level-AA result field (SLAR) values (clause 9.11.2.14, octet 3
-// bits 1-2). The value is the raw 2-bit field where bit 1 is the least
-// significant bit, matching the bit patterns listed in table 9.11.2.14.1.
+// bits 1-2, field mask 0x03). Values match table 9.11.2.14.1 and the
+// Wireshark NAS-5GS dissector (hf ...response.slar).
 const (
-	SLARNoInformation uint8 = 0x00 // bit1=0 bit2=0
-	SLARNotSuccessful uint8 = 0x01 // bit1=1 bit2=0: not successful or authorization revoked
-	SLARSuccessful    uint8 = 0x02 // bit1=0 bit2=1: authentication and authorization was successful
-	SLARReserved      uint8 = 0x03 // bit1=1 bit2=1
+	SLARNoInformation uint8 = 0x00 // No information
+	SLARSuccessful    uint8 = 0x01 // authentication and authorization was successful
+	SLARNotSuccessful uint8 = 0x02 // not successful, or authorization is revoked
+	SLARReserved      uint8 = 0x03
 )
 
 // C2 authorization result field (C2AR) values (clause 9.11.2.14, octet 3
-// bits 3-4). Same encoding convention as SLAR.
+// bits 3-4, field mask 0x0c).
 const (
-	C2ARNoInformation uint8 = 0x00
-	C2ARNotSuccessful uint8 = 0x01
-	C2ARSuccessful    uint8 = 0x02
+	C2ARNoInformation uint8 = 0x00 // No information
+	C2ARSuccessful    uint8 = 0x01 // C2 authorization was successful
+	C2ARNotSuccessful uint8 = 0x02 // not successful, or authorization is revoked
 	C2ARReserved      uint8 = 0x03
 )
 
@@ -78,9 +78,8 @@ const maxContainerContentsLen = 0xFFFF
 
 // Errors returned by the decoders.
 var (
-	ErrTruncated    = errors.New("nas5g: service-level-AA container: unexpected end of data")
-	ErrUnknownParam = errors.New("nas5g: service-level-AA container: unknown parameter IEI")
-	ErrTooLong      = errors.New("nas5g: service-level-AA container: value too long to encode")
+	ErrTruncated = errors.New("nas5g: service-level-AA container: unexpected end of data")
+	ErrTooLong   = errors.New("nas5g: service-level-AA container: value too long to encode")
 )
 
 // Parameter is a single service-level-AA parameter carried in the container
@@ -135,29 +134,33 @@ func (c ServiceLevelAAContainer) EncodeIE(iei uint8) ([]byte, error) {
 }
 
 // DecodeContents decodes the container contents (octets 4..n) into a
-// ServiceLevelAAContainer. Unknown parameter IEIs cannot be skipped safely
-// because their length format is unknown, so decoding stops with
-// ErrUnknownParam.
+// ServiceLevelAAContainer.
+//
+// The framing of each parameter is derived from its "Type of service-level-AA
+// parameter" octet, following the type 1 / type 4 / type 6 IE rules of
+// 3GPP TS 24.007 (the same classification the Wireshark NAS-5GS dissector
+// uses):
+//
+//	bit 8 set        -> type 1: single octet, value in the low nibble
+//	high nibble 0x7  -> type 6: two octet length field
+//	otherwise        -> type 4: one octet length field
+//
+// Parameters with an unknown IEI are preserved as *UnknownParameter (per
+// table 9.11.2.10.1 a receiver ignores them, but they are kept so the
+// container round-trips).
 func DecodeContents(data []byte) (ServiceLevelAAContainer, error) {
 	var c ServiceLevelAAContainer
 	for i := 0; i < len(data); {
 		first := data[i]
 
-		// Type 1 parameter: a single octet whose high nibble is the IEI
-		// (figure 9.11.2.10.6). Only the pending indication (IEI 0xA-) is
-		// defined.
-		if first&0xF0 == IEIServiceLevelAAPendingIndication {
-			c.Parameters = append(c.Parameters, &ServiceLevelAAPendingIndication{
-				SLAPI: first&0x01 != 0,
-			})
+		switch {
+		case first&0x80 != 0:
+			// Type 1 parameter (figure 9.11.2.10.6).
+			c.Parameters = append(c.Parameters, decodeType1Param(first))
 			i++
-			continue
-		}
 
-		switch first {
-		case IEIServiceLevelAAPayload:
-			// Type 6 parameter: IEI, two octet length, then value
-			// (figure 9.11.2.10.4).
+		case first&0xF0 == 0x70:
+			// Type 6 parameter (figure 9.11.2.10.4).
 			if i+3 > len(data) {
 				return c, ErrTruncated
 			}
@@ -166,18 +169,11 @@ func DecodeContents(data []byte) (ServiceLevelAAContainer, error) {
 			if start+length > len(data) {
 				return c, ErrTruncated
 			}
-			c.Parameters = append(c.Parameters, &ServiceLevelAAPayload{
-				Payload: cloneBytes(data[start : start+length]),
-			})
+			c.Parameters = append(c.Parameters, decodeType6Param(first, data[start:start+length]))
 			i = start + length
 
-		case IEIServiceLevelDeviceID,
-			IEIServiceLevelAAServerAddress,
-			IEIServiceLevelAAResponse,
-			IEIServiceLevelAAPayloadType,
-			IEIServiceLevelAAServiceStatusInd:
-			// Type 4 parameter: IEI, one octet length, then value
-			// (figure 9.11.2.10.3).
+		default:
+			// Type 4 parameter (figure 9.11.2.10.3).
 			if i+2 > len(data) {
 				return c, ErrTruncated
 			}
@@ -192,9 +188,6 @@ func DecodeContents(data []byte) (ServiceLevelAAContainer, error) {
 			}
 			c.Parameters = append(c.Parameters, p)
 			i = start + length
-
-		default:
-			return c, fmt.Errorf("%w 0x%02x", ErrUnknownParam, first)
 		}
 	}
 	return c, nil
@@ -217,6 +210,25 @@ func DecodeIE(data []byte) (iei uint8, c ServiceLevelAAContainer, n int, err err
 		return iei, ServiceLevelAAContainer{}, 0, err
 	}
 	return iei, c, 3 + length, nil
+}
+
+// decodeType1Param builds a type 1 parameter from its single octet (IEI in
+// the high nibble, value in the low nibble).
+func decodeType1Param(octet uint8) Parameter {
+	switch octet & 0xF0 {
+	case IEIServiceLevelAAPendingIndication:
+		return &ServiceLevelAAPendingIndication{SLAPI: octet&0x01 != 0}
+	default:
+		return &UnknownParameter{Typ: octet}
+	}
+}
+
+// decodeType6Param builds a type 6 parameter from its value part.
+func decodeType6Param(iei uint8, value []byte) Parameter {
+	if iei == IEIServiceLevelAAPayload {
+		return &ServiceLevelAAPayload{Payload: cloneBytes(value)}
+	}
+	return &UnknownParameter{Typ: iei, Value: cloneBytes(value)}
 }
 
 // decodeType4Param builds the concrete parameter for a type 4 IEI from its
@@ -259,7 +271,7 @@ func decodeType4Param(iei uint8, value []byte) (Parameter, error) {
 		}, nil
 
 	default:
-		return nil, fmt.Errorf("%w 0x%02x", ErrUnknownParam, iei)
+		return &UnknownParameter{Typ: iei, Value: cloneBytes(value)}, nil
 	}
 }
 
@@ -448,4 +460,32 @@ func (p *ServiceLevelAAServiceStatusIndication) appendParam(dst []byte) ([]byte,
 		octet3 |= 0x01
 	}
 	return appendType4(dst, IEIServiceLevelAAServiceStatusInd, []byte{octet3})
+}
+
+// ---------------------------------------------------------------------------
+// Unknown parameter
+// ---------------------------------------------------------------------------
+
+// UnknownParameter preserves a service-level-AA parameter whose IEI is not
+// defined in table 9.11.2.10.1, so the container can still be decoded and
+// re-encoded without loss. The framing (type 1/4/6) is derived from Typ: bit 8
+// set is type 1 (Value is unused, the value lives in the low nibble of Typ),
+// high nibble 0x7 is type 6, and otherwise type 4.
+type UnknownParameter struct {
+	Typ   uint8
+	Value []byte
+}
+
+// IEI returns the raw parameter type octet.
+func (p *UnknownParameter) IEI() uint8 { return p.Typ }
+
+func (p *UnknownParameter) appendParam(dst []byte) ([]byte, error) {
+	switch {
+	case p.Typ&0x80 != 0:
+		return append(dst, p.Typ), nil
+	case p.Typ&0xF0 == 0x70:
+		return appendType6(dst, p.Typ, p.Value)
+	default:
+		return appendType4(dst, p.Typ, p.Value)
+	}
 }
