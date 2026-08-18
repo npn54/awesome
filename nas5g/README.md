@@ -56,14 +56,24 @@ decoded2, err := nas5g.DecodeContents(contents)
 
 ## Notes
 
-- `SLAR`/`C2AR` in `ServiceLevelAAResponse` hold the raw 2-bit field values
-  (bit 1 = LSB), matching the bit patterns of table 9.11.2.14.1. Use the
-  `SLAR*` / `C2AR*` constants.
+- `SLAR`/`C2AR` in `ServiceLevelAAResponse` hold the 2-bit field values
+  (bit 1 = LSB) with masks `0x03` and `0x0c`. Use the `SLAR*` / `C2AR*`
+  constants (raw `1` = successful, `2` = not successful/revoked).
 - Server addresses store the raw address octets: 4 (IPv4), 16 (IPv6), 20
   (IPv4v6), or the FQDN octets encoded per clause 19.4.2.1 of 3GPP TS 23.003.
-- Per table 9.11.2.10.1 a receiver must ignore parameters with an unknown IEI;
-  because an unknown IEI has no known length format it cannot be skipped
-  safely, so `DecodeContents` returns `ErrUnknownParam` instead of guessing.
+- Parameters with an unknown IEI are decoded to `*UnknownParameter` and
+  re-encoded losslessly. The framing (type 1/4/6) is derived from the IEI
+  using the 3GPP TS 24.007 rule (bit 8 → type 1, high nibble `0x7` → type 6,
+  otherwise type 4), the same classification the Wireshark dissector uses.
+
+## Verification
+
+The bit-level encoding was cross-checked against Wireshark's reference
+NAS-5GS dissector (`epan/dissectors/packet-nas_5gs.c`,
+`de_nas_5gs_cmn_service_level_aa_cont`): parameter framing, the SLAR/C2AR
+masks (`0x03` / `0x0c`) and value meanings, the SLAPI/UAS bit (`0x01`), the
+server-address layout, and the payload's 2-octet length all match. See
+`TestGoldenVectorWiresharkAligned`.
 
 ## Test
 
